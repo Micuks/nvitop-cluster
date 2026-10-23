@@ -17,7 +17,7 @@ Designed for multi-node jobs (e.g. DeepSpeed / torchrun / MPI) where plain `nvit
 - **Wide dual bars**: GPU-Util and Memory-Usage (width scales with terminal)
 - **Adaptive density**: compact per-GPU tables expand into host-average UTIL/VRAM line charts when terminal area leaves room
 - **Uniform grid**: common 8-host and 16-host jobs use equal 2-column×4-row / 4×4 cards; partial final rows stay equal and centered
-- **Command + runtime**: repeated rank commands collapse to one `CMD ×N` row per host with nvitop-style `TIME`; detail view shows each PID's runtime
+- **Per-GPU command + runtime**: every GPU row shows its own `TIME` (nvitop-style) and `COMMAND`, the full command (never abbreviated). `COMMAND` gets as much width as the gauges can spare; a command that still does not fit scrolls (rests 2 s at each end, `…` marks the hidden side; Ctrl-E starts from the tail). Adjacent GPUs running the same command show it once, then `"`. The detail view shows each PID's full command and runtime
 - **Process names**: optional host-PID → container-PID remap for Kubernetes/container jobs
 - **Watch mode by default** (2s); keys:
   - **Ctrl-A** / `a` — CMD head (like nvitop)

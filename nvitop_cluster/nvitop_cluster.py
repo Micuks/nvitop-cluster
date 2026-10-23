@@ -17,7 +17,9 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import termios
+import threading
 import time
 import tty
 from collections import deque
@@ -37,7 +39,7 @@ SSH_CFG = os.environ.get("NVITOP_CLUSTER_SSH_CONFIG", "/etc/kml/ssh/ssh_config")
 PROBE = os.path.join(TOOL, "nvitop_cluster_probe.py")
 
 
-def _probe_shell_cmd() -> str:
+def _probe_shell_cmd(args: str = "", replace_shell: bool = False) -> str:
     """Portable shell snippet: run probe via installed module or script path.
 
     On multi-node jobs, peers need either:
@@ -46,14 +48,16 @@ def _probe_shell_cmd() -> str:
     """
     # Quote path for remote shells; keep ASCII-safe.
     probe_q = PROBE.replace("'", "'\"'\"'")
+    run = "exec $PY" if replace_shell else "$PY"
+    tail = f" {args}" if args else ""
     return (
         "if [ -x /opt/conda/envs/py312/bin/python3 ]; then "
         "PY=/opt/conda/envs/py312/bin/python3; "
         "elif command -v python3 >/dev/null 2>&1; then PY=python3; "
         "else PY=python; fi; "
         "if $PY -c 'import nvitop_cluster.nvitop_cluster_probe' >/dev/null 2>&1; then "
-        "$PY -m nvitop_cluster.nvitop_cluster_probe; "
-        f"elif [ -f '{probe_q}' ]; then $PY '{probe_q}'; "
+        f"{run} -m nvitop_cluster.nvitop_cluster_probe{tail}; "
+        f"elif [ -f '{probe_q}' ]; then {run} '{probe_q}'{tail}; "
         "else echo 'nvitop-cluster: probe not found "
         "(pip install nvitop-cluster on each node, or set NVITOP_CLUSTER_HOME)' >&2; "
         "exit 127; fi"
@@ -110,7 +114,20 @@ def is_local(host: str, local_ips: set) -> bool:
     return False
 
 
-def _ssh_base() -> List[str]:
+def _control_dir() -> Optional[str]:
+    """Private directory for ssh ControlMaster sockets (None when disabled)."""
+    if os.environ.get("NVITOP_CLUSTER_SSH_REUSE", "1").strip().lower() in ("0", "false", "no"):
+        return None
+    path = os.path.join(tempfile.gettempdir(), f"nvitop-cluster-ssh-{os.getuid()}")
+    try:
+        os.makedirs(path, mode=0o700, exist_ok=True)
+        os.chmod(path, 0o700)
+    except OSError:
+        return None
+    return path
+
+
+def _ssh_base(reuse: bool = True) -> List[str]:
     cmd = [
         "ssh",
         "-o", "BatchMode=yes",
@@ -118,10 +135,40 @@ def _ssh_base() -> List[str]:
         "-o", "StrictHostKeyChecking=no",
         "-o", "UserKnownHostsFile=/dev/null",
         "-o", "LogLevel=ERROR",
+        "-o", "ServerAliveInterval=5",
+        "-o", "ServerAliveCountMax=3",
     ]
+    control = _control_dir() if reuse else None
+    if control:
+        # One connection per host, reused by every refresh: no new handshake
+        # or login (about 2.5 s and one sshd session) per probe.
+        cmd.extend([
+            "-o", "ControlMaster=auto",
+            "-o", f"ControlPath={control}/%C",
+            "-o", "ControlPersist=120",
+        ])
     if os.path.isfile(SSH_CFG):
         cmd.extend(["-F", SSH_CFG])
     return cmd
+
+
+def close_connections(hosts: Sequence[str]) -> None:
+    """Ask each reused ssh master to exit (they also expire on their own)."""
+    if not _control_dir():
+        return
+    procs = [
+        subprocess.Popen(
+            _ssh_base() + ["-O", "exit", f"root@{host}"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        for host in hosts
+    ]
+    for proc in procs:
+        try:
+            proc.wait(timeout=3)
+        except Exception:
+            proc.kill()
 
 
 def run_probe(host: str, local: bool) -> Tuple[str, Optional[dict], Optional[str]]:
@@ -199,12 +246,12 @@ def bar_color(pct: float, width: int, enable: bool, used_code: Optional[str] = N
 
 
 def util_level_code(pct: float) -> str:
-    """Training-oriented utilization colors: busy is healthy, idle is not."""
-    if pct >= 70:
-        return "92"  # green
-    if pct >= 20:
+    """Load colors: idle is green, saturated is red (same scale as VRAM)."""
+    if pct >= 75:
+        return "91"  # red
+    if pct >= 40:
         return "93"  # yellow
-    return "91"  # red
+    return "92"  # green
 
 
 def memory_level_code(pct: float) -> str:
@@ -317,6 +364,145 @@ def _format_running_time(seconds: object) -> str:
     if hours > 0:
         return f"{hours:d}:{minutes:02d}:{secs:02d}"
     return f"{minutes:d}:{secs:02d}"
+
+
+class ProbeStreams:
+    """One long-lived probe per host; the UI only ever reads the latest sample.
+
+    Each host gets a reader thread that keeps ``probe --stream N`` running
+    (over one reused ssh connection for remote hosts) and stores the newest
+    JSON line.  A host that stops answering is shown as an error after
+    ``stale_after`` seconds and restarted with a short back-off.  Probes
+    that cannot stream (older installs print once and exit) are re-run every
+    ``interval`` seconds instead.
+    """
+
+    def __init__(self, hosts: Sequence[str], interval: float, argv_for=None, stale_after: float = 0.0):
+        self.interval = max(0.5, float(interval))
+        self.stale_after = stale_after or max(10.0, 4 * self.interval)
+        local_ips = _local_ips()
+        self._argv_for = argv_for or self._default_argv
+        self._hosts = [
+            {
+                "host": h,
+                "label": f"{h} (local)" if is_local(h, local_ips) else h,
+                "local": is_local(h, local_ips),
+                "payload": None,
+                "stamp": 0.0,
+                "seq": 0,
+                "seen": 0,
+                "error": "connecting…",
+                "proc": None,
+            }
+            for h in hosts
+        ]
+        self._stop = threading.Event()
+        self._lock = threading.Lock()
+        self._threads: List[threading.Thread] = []
+        self.version = 0
+
+    def _default_argv(self, host: str, local: bool) -> List[str]:
+        cmd = _probe_shell_cmd(f"--stream {self.interval:g}", replace_shell=True)
+        if local:
+            return ["bash", "-lc", cmd]
+        return _ssh_base() + [f"root@{host}", cmd]
+
+    def start(self) -> None:
+        for entry in self._hosts:
+            thread = threading.Thread(target=self._run, args=(entry,), daemon=True)
+            thread.start()
+            self._threads.append(thread)
+
+    def stop(self) -> None:
+        self._stop.set()
+        for entry in self._hosts:
+            proc = entry["proc"]
+            if proc is not None and proc.poll() is None:
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+
+    def _set(self, entry: dict, **fields) -> None:
+        with self._lock:
+            entry.update(fields)
+            self.version += 1
+
+    def _run(self, entry: dict) -> None:
+        backoff = 1.0
+        while not self._stop.is_set():
+            started = time.monotonic()
+            samples = 0
+            noise = ""
+            try:
+                proc = subprocess.Popen(
+                    self._argv_for(entry["host"], entry["local"]),
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    bufsize=1,
+                )
+            except OSError as exc:
+                self._set(entry, error=str(exc)[:200])
+                self._stop.wait(backoff)
+                backoff = min(10.0, backoff * 2)
+                continue
+            entry["proc"] = proc
+            for line in proc.stdout:
+                text = line.strip()
+                if not text.startswith("{"):
+                    noise = text[:200] or noise
+                    continue
+                try:
+                    payload = json.loads(text)
+                except ValueError:
+                    continue
+                samples += 1
+                backoff = 1.0
+                with self._lock:
+                    entry.update(payload=payload, stamp=time.monotonic(), error=None)
+                    entry["seq"] += 1
+                    self.version += 1
+            proc.stdout.close()
+            proc.wait()
+            if self._stop.is_set():
+                return
+            if samples == 0:
+                self._set(entry, error=noise or f"probe exited ({proc.returncode})")
+                self._stop.wait(backoff)
+                backoff = min(10.0, backoff * 2)
+            else:
+                # Ended after good samples: reconnect, but never faster than
+                # ``interval`` (this also covers probes that cannot stream).
+                self._stop.wait(max(0.2, self.interval - (time.monotonic() - started)))
+
+    def snapshot(self) -> List[Tuple[str, Optional[dict], Optional[str]]]:
+        now = time.monotonic()
+        out = []
+        with self._lock:
+            for entry in self._hosts:
+                payload, error = entry["payload"], entry["error"]
+                if payload is not None and now - entry["stamp"] > self.stale_after:
+                    payload, error = None, f"no data for {now - entry['stamp']:.0f}s (reconnecting)"
+                elif payload is not None:
+                    error = None
+                out.append((entry["label"], payload, error))
+        return out
+
+    def drain(self) -> List[Tuple[str, Optional[dict], Optional[str]]]:
+        """Hosts with a sample the caller has not seen yet (for history)."""
+        fresh = []
+        with self._lock:
+            for entry in self._hosts:
+                if entry["seq"] != entry["seen"]:
+                    entry["seen"] = entry["seq"]
+                    fresh.append((entry["label"], entry["payload"], None))
+        return fresh
+
+    def has_data(self) -> bool:
+        with self._lock:
+            return any(entry["payload"] is not None for entry in self._hosts)
 
 
 def collect(hosts: Sequence[str]) -> List[Tuple[str, Optional[dict], Optional[str]]]:
@@ -674,7 +860,7 @@ def _overview_geometry(
         per_block = usable // host_rows
         gap_width = 3 if candidate > 1 else 0
         block_width = (cols - gap_width * (candidate - 1)) // candidate
-        gpu_columns = 2 if block_width >= 140 and max_gpus >= 4 else 1
+        gpu_columns = _gpu_columns(block_width, max_gpus)
         gpu_rows = (max_gpus + gpu_columns - 1) // gpu_columns
         compact_height = max(4, gpu_rows + 4)
         if per_block < compact_height:
@@ -682,7 +868,9 @@ def _overview_geometry(
         surplus = per_block - compact_height
         graph_lines = min(7, surplus) if surplus >= 5 else 0
         exact_grid = int(len(entries) % candidate == 0)
-        graph_quality = -abs(graph_lines - 7) if graph_lines else -7
+        # Five rows already make a legible chart; past that prefer wider cards
+        # (more room for BAR/COMMAND columns) over a slightly taller chart.
+        graph_quality = min(graph_lines, 5) if graph_lines else -1
         choices.append(
             (
                 graph_quality,
@@ -708,7 +896,7 @@ def _overview_geometry(
     for candidate in range(1, max_columns + 1):
         gap_width = 3 if candidate > 1 else 0
         block_width = (cols - gap_width * (candidate - 1)) // candidate
-        gpu_columns = 2 if block_width >= 140 and max_gpus >= 4 else 1
+        gpu_columns = _gpu_columns(block_width, max_gpus)
         gpu_rows = (max_gpus + gpu_columns - 1) // gpu_columns
         compact_height = max(4, gpu_rows + 4)
         block_rows = max(1, (rows - 2) // (compact_height + 1))
@@ -889,90 +1077,143 @@ def _card_top(left: str, right: str, width: int, code: str, color_on: bool) -> s
     return color("╭" + inside + "╮", code, color_on)
 
 
-def _card_bottom(summary: str, width: int, color_on: bool) -> str:
-    summary_width = max(1, width - 6)
-    if _visible_len(summary) > summary_width:
-        summary = _fit_plain(_ANSI_RE.sub("", summary), summary_width)
-    fill = max(1, width - _visible_len(summary) - 5)
-    return (
-        color("╰─ ", "36", color_on)
-        + summary
-        + color(" " + "─" * fill + "╯", "36", color_on)
-    )
+def _card_bottom(width: int, color_on: bool) -> str:
+    return color("╰" + "─" * max(1, width - 2) + "╯", "36", color_on)
 
 
-def _host_detail_lines(gpus: Sequence[dict], limit: int, color_on: bool) -> List[str]:
-    """Use small vertical leftovers for useful aggregates, never blank filler."""
-    if not gpus or limit <= 0:
-        return []
-    utils = [float(gpu.get("util") or 0.0) for gpu in gpus]
-    mems = []
-    temps = [float(gpu.get("temp") or 0.0) for gpu in gpus]
-    powers = [float(gpu.get("power") or 0.0) for gpu in gpus]
-    memory_used = 0.0
-    memory_total = 0.0
-    for gpu in gpus:
-        total = float(gpu.get("mem_total") or 0.0)
-        used = float(gpu.get("mem_used") or 0.0)
-        memory_used += used
-        memory_total += total
-        mems.append(used / total * 100.0 if total else 0.0)
-    lines = [
-        (
-            " UTIL RANGE  min "
-            + color(f"{min(utils):>3.0f}%", util_level_code(min(utils)), color_on)
-            + f"   avg {sum(utils) / len(utils):>3.0f}%   max {max(utils):>3.0f}%"
-        ),
-        (
-            " VRAM RANGE  min "
-            + color(f"{min(mems):>3.0f}%", memory_level_code(min(mems)), color_on)
-            + f"   avg {sum(mems) / len(mems):>3.0f}%   max {max(mems):>3.0f}%"
-        ),
-        f" THERMAL  {min(temps):.0f}–{max(temps):.0f}C   POWER  {sum(powers) / 1000.0:.1f}kW total",
-        (
-            f" VRAM TOTAL  {memory_used / 1024:.1f}/{memory_total / 1024:.0f}G"
-            f"   GPU BUSY  {sum(value >= 70 for value in utils)}/{len(utils)}"
-        ),
-    ]
-    return lines[:limit]
+def _gpu_columns(width: int, gpu_count: int) -> int:
+    """Fold GPU rows into two table columns only when each cell can hold a COMMAND."""
+    return 2 if width >= 210 and gpu_count >= 4 else 1
 
 
-def _command_summary(payload: Optional[dict], width: int, align: str, color_on: bool) -> str:
-    procs = (payload or {}).get("procs") or []
-    if not procs:
-        return color("CMD", "1;93", color_on) + color("  — no compute process", "90", color_on)
-    groups: Dict[str, List[dict]] = {}
-    users = set()
-    for proc in procs:
-        cmd = normalize_cmd(proc.get("cmdline") or "?")
-        groups.setdefault(cmd, []).append(proc)
-        users.add((proc.get("user") or "?")[:8])
-    lead_cmd, lead_procs = sorted(groups.items(), key=lambda item: (-len(item[1]), item[0]))[0]
-    user = next(iter(users)) if len(users) == 1 else "mixed"
-    group_note = "" if len(groups) == 1 else f"/{len(groups)}cmd"
-    elapsed_values = [proc.get("elapsed") for proc in lead_procs if proc.get("elapsed") is not None]
-    elapsed = _format_running_time(max(elapsed_values)) if elapsed_values else "N/A"
-    badge = f"CMD ×{len(procs)}{group_note}"
-    runtime = f"TIME {elapsed}"
-    prefix = f"{badge}  {runtime}  {user} "
-    command = _fit_plain(lead_cmd, max(1, width - len(prefix)), align)
-    return (
-        color(badge, "1;93", color_on)
-        + "  "
-        + color(runtime, "1;96", color_on)
-        + "  "
-        + color(user, "90", color_on)
-        + " "
-        + color(command, "97", color_on)
-    )
+_COMMAND_MIN = 16
+_BAR_MAX = 24
+_BAR_MIN = 14
+_SCROLL_CPS = 8.0  # characters per second while a long command scrolls
+_SCROLL_HOLD = 2.0  # seconds to rest at each end
+_animating = [False]  # set by render when some COMMAND text is scrolling
+
+
+def _table_spec(
+    cell_width: int, show_procs: bool, show_type: bool = True, command_need: int = 0
+) -> dict:
+    """Pick gauge width and optional columns for one GPU table cell.
+
+    TEMP and PWR are always shown.  COMMAND is the full command: it gets
+    ``command_need`` columns when the gauges can still keep ``_BAR_MIN``;
+    otherwise it takes about 60% of the width and the command scrolls.
+    Only the absolute USED/TOTAL column is shed, and only when the gauges
+    would otherwise fall under ``_BAR_MIN``.
+    """
+    process_cols = 12 if show_procs else 0  # TIME (2+8) and COMMAND separator (2)
+    prefix = 23 if show_type else 17
+    keep_used = True
+    while True:
+        extra = 11 + 5 + 6 if keep_used else 5 + 6  # USED/TOTAL, TEMP, PWR
+        remaining = cell_width - prefix - process_cols - extra
+        if show_procs:
+            if command_need and command_need <= remaining - 2 * _BAR_MIN:
+                command_w = max(_COMMAND_MIN, command_need)  # the whole command fits
+            else:
+                command_w = max(_COMMAND_MIN, min(remaining * 6 // 10, remaining - 2 * _BAR_MIN))
+        else:
+            command_w = 0
+        gauge = (remaining - command_w) // 2
+        if gauge >= _BAR_MIN or not keep_used:
+            break
+        keep_used = False
+    gauge = max(4, min(_BAR_MAX, gauge))
+    command_w = max(0, remaining - 2 * gauge) if show_procs else 0
+    return {
+        "gauge": gauge,
+        "command_w": command_w,
+        "used": keep_used,
+        "temp": True,
+        "power": True,
+        "type": show_type,
+        "span": command_need,
+    }
+
+
+def _marquee(
+    text: str, width: int, clock: float, align: str = "left", span: int = 0
+) -> str:
+    """``text`` cropped to ``width``; long text scrolls with the clock.
+
+    It rests at the head, scrolls to the tail, rests there, then restarts.
+    ``span`` is the longest text in the column: every row follows the same
+    schedule (each clamped to its own length) so the column moves as one.
+    ``…`` marks the side that still has hidden text.  ``align='right'``
+    starts at the tail instead.
+    """
+    if len(text) <= width:
+        return text
+    if width <= 2:
+        return text[:width]
+    _animating[0] = True
+    own_max = len(text) - width
+    max_off = max(own_max, max(span, len(text)) - width)
+    travel = max_off / _SCROLL_CPS
+    phase = clock % (2 * _SCROLL_HOLD + travel)
+    if phase < _SCROLL_HOLD:
+        off = 0
+    elif phase < _SCROLL_HOLD + travel:
+        off = int((phase - _SCROLL_HOLD) * _SCROLL_CPS)
+    else:
+        off = max_off
+    if align == "right":
+        off = max_off - off
+    off = max(0, min(off, own_max))
+    window = list(text[off : off + width])
+    if off > 0:
+        window[0] = "…"
+    if off < own_max:
+        window[-1] = "…"
+    return "".join(window)
+
+
+def _elapsed_code(seconds: object) -> str:
+    try:
+        total = float(seconds)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return "90"
+    if total < 300:
+        return "93"  # just (re)started
+    if total >= 86400:
+        return "96"  # long-running
+    return "37"
+
+
+def _table_header(spec: dict, show_procs: bool) -> str:
+    metric = spec["gauge"] + 5
+    text = f" {'#':>2} " + (f"{'TYPE':<5}  " if spec["type"] else " ")
+    text += f"{'UTIL':<{metric}}  {'VRAM':<{metric}}"
+    if spec["used"]:
+        text += f"  {'USED/TOTAL':<9}"
+    if spec["temp"]:
+        text += f" {'TEMP':>4}"
+    if spec["power"]:
+        text += f" {'PWR':>5}"
+    if show_procs:
+        text += f"  {'TIME':>8}  COMMAND"
+    return text
+
+
+def _lead_proc(procs: Sequence[dict]) -> dict:
+    """The process that represents a GPU: most memory, then lowest PID."""
+    return max(procs, key=lambda p: (float(p.get("mem_mib") or 0.0), -int(p.get("pid") or 0)))
 
 
 def _gpu_table_cell(
     gpu: dict,
     procs: Sequence[dict],
     width: int,
-    gauge_w: int,
+    spec: dict,
+    show_procs: bool,
     color_on: bool,
+    repeat: bool = False,
+    cmd_align: str = "left",
+    clock: float = 0.0,
 ) -> str:
     gi = int(gpu.get("index", -1))
     total = float(gpu.get("mem_total") or 0.0)
@@ -981,28 +1222,67 @@ def _gpu_table_cell(
     util = float(gpu.get("util") or 0.0)
     temp = float(gpu.get("temp") or 0.0)
     power = float(gpu.get("power") or 0.0)
-    reason = _attention_reasons(gpu, procs)
-    reason_s = " " + color(f"⚠ {'+'.join(reason)}", "91", color_on) if reason else ""
+    gauge = spec["gauge"]
     util_code = util_level_code(util)
     mem_code = memory_level_code(mem_pct)
     row = (
-        f" {gi:>2} {short_gpu_name(gpu.get('name', '')):<5}  "
-        + bar_color(util, gauge_w, color_on, util_code)
+        f" {gi:>2} "
+        + (f"{short_gpu_name(gpu.get('name', '')):<5}  " if spec["type"] else " ")
+        + bar_color(util, gauge, color_on, util_code)
         + " "
         + color(f"{util:>3.0f}%", util_code, color_on)
         + "  "
-        + bar_color(mem_pct, gauge_w, color_on, mem_code)
+        + bar_color(mem_pct, gauge, color_on, mem_code)
         + " "
         + color(f"{mem_pct:>3.0f}%", mem_code, color_on)
-        + f"  {used/1024:>4.1f}/{total/1024:.0f}G "
-        + color(
+    )
+    if spec["used"]:
+        row += f"  {f'{used / 1024:.1f}/{total / 1024:.0f}G':<9}"
+    if spec["temp"]:
+        row += " " + color(
             f"{temp:>3.0f}C",
             level_code(min(100.0, max(0.0, (temp - 30) * 2))),
             color_on,
         )
-        + f" {power:>4.0f}W{reason_s}"
-    )
+    if spec["power"]:
+        row += f" {power:>4.0f}W"
+    if show_procs:
+        reason = _attention_reasons(gpu, procs)
+        reason_s = color(f"⚠ {'+'.join(reason)}", "91", color_on) + " " if reason else ""
+        if procs:
+            lead = _lead_proc(procs)
+            cmds = {normalize_cmd(p.get("cmdline") or "?") for p in procs}
+            lead_cmd = normalize_cmd(lead.get("cmdline") or "?")
+            extra = f" +{len(cmds) - 1}" if len(cmds) > 1 else ""
+            elapsed = lead.get("elapsed")
+            if repeat:
+                job = color('"', "90", color_on)  # same command as the row above
+            else:
+                reason_w = _visible_len(reason_s)
+                text = _marquee(
+                    lead_cmd,
+                    max(1, spec["command_w"] - reason_w - len(extra)),
+                    clock,
+                    cmd_align,
+                    spec["span"],
+                )
+                job = color(text, "96" if lead.get("resolved") else "91", color_on) + extra
+            row += "  " + color(f"{_format_running_time(elapsed):>8}", _elapsed_code(elapsed), color_on)
+            row += "  " + reason_s + job
+        else:
+            row += "  " + color(f"{'—':>8}", "90", color_on) + "  " + reason_s
+    elif _attention_reasons(gpu, procs):
+        row += " " + color(f"⚠ {'+'.join(_attention_reasons(gpu, procs))}", "91", color_on)
     return _pad_visible(row, width)
+
+
+def _title_right(parts: Sequence[str], room: int) -> str:
+    """Longest prefix of ``parts`` (joined by ·) that fits ``room``."""
+    for count in range(len(parts), 0, -1):
+        text = " · ".join(parts[:count])
+        if len(text) <= room:
+            return text
+    return ""
 
 
 def _overview_block(
@@ -1015,6 +1295,7 @@ def _overview_block(
     selected_host: int,
     history_lines: int,
     history: Optional[dict],
+    clock: float = 0.0,
 ) -> List[str]:
     index, label, payload, err = entry
     local = label.endswith(" (local)")
@@ -1022,21 +1303,39 @@ def _overview_block(
     selected = index == selected_host
     gpus = (payload or {}).get("gpus") or []
     grouped = _by_gpu(payload)
+    tag = "local" if local else "remote"
+    header_code = "1;96" if selected else "36"
+    host_title = f"▸ {host} {tag}" if selected else f" {host} {tag}"
+    left = f"─{host_title} "
+
     if gpus:
-        avg_util = sum(float(g.get("util") or 0.0) for g in gpus) / len(gpus)
+        utils = [float(g.get("util") or 0.0) for g in gpus]
+        temps = [float(g.get("temp") or 0.0) for g in gpus]
+        powers = [float(g.get("power") or 0.0) for g in gpus]
+        avg_util = sum(utils) / len(utils)
         avg_mem = sum(
             float(g.get("mem_used") or 0.0) / float(g.get("mem_total") or 1.0) * 100.0
             for g in gpus
         ) / len(gpus)
+        gpu_types = sorted({short_gpu_name(gpu.get("name", "")) for gpu in gpus})
+        gpu_tag = f"{len(gpus)}×{gpu_types[0]}" if len(gpu_types) == 1 else f"{len(gpus)} GPUs"
+        attention_count = sum(
+            bool(_attention_reasons(gpu, grouped.get(int(gpu.get("index", -1)), [])))
+            for gpu in gpus
+        )
+        parts = [
+            gpu_tag,
+            f"busy {sum(value >= 5 for value in utils)}/{len(gpus)}",
+            f"{min(temps):.0f}–{max(temps):.0f}C",
+            f"{sum(powers) / 1000.0:.1f}kW",
+        ]
+        if attention_count:
+            parts.insert(2, f"ATTN {attention_count}")
+        right = _title_right(parts, max(1, width - 2 - len(left) - 3))
     else:
-        avg_util = 0.0
-        avg_mem = 0.0
-    tag = "local" if local else "remote"
-    header_code = "1;96" if selected else "36"
-    gpu_types = sorted({short_gpu_name(gpu.get("name", "")) for gpu in gpus})
-    gpu_tag = f"{len(gpus)}×{gpu_types[0]}" if len(gpu_types) == 1 else f"{len(gpus)} GPUs"
-    host_title = f"▸ {host} {tag}" if selected else f" {host} {tag}"
-    lines = [_card_top(host_title, gpu_tag, width, header_code, color_on)]
+        avg_util = avg_mem = 0.0
+        right = ""
+    lines = [_card_top(host_title, right, width, header_code, color_on)]
 
     if err:
         lines.append(_card_row(color(f" ERROR  {err}", "91", color_on), width))
@@ -1045,56 +1344,48 @@ def _overview_block(
     elif not gpus:
         lines.append(_card_row(" (no GPUs)", width))
     else:
-        attention_count = sum(
-            bool(_attention_reasons(gpu, grouped.get(int(gpu.get("index", -1)), [])))
-            for gpu in gpus
-        )
-        status = (
-            color(f"ATTN {attention_count}", "91", color_on)
-            if attention_count
-            else color("OK", "92", color_on)
-        )
-        summary = (
-            " AVG  UTIL "
-            + color(f"{avg_util:>3.0f}%", util_level_code(avg_util), color_on)
-            + "   VRAM "
-            + color(f"{avg_mem:>3.0f}%", memory_level_code(avg_mem), color_on)
-            + f"   PROCS {len(payload.get('procs') or []):>2}   "
-            + status
-        )
-        lines.append(_card_row(summary, width))
-        gpu_columns = 2 if width >= 140 and len(gpus) >= 4 else 1
+        gpu_columns = _gpu_columns(width, len(gpus))
         gpu_rows = (len(gpus) + gpu_columns - 1) // gpu_columns
-        detail_lines = max(0, height - (gpu_rows + 4) - history_lines)
-        lines.extend(
-            _card_row(detail, width)
-            for detail in _host_detail_lines(gpus, min(4, detail_lines), color_on)
-        )
-        lines.extend(
-            _card_row(chart_line, width)
-            for chart_line in _host_history_lines(
-                history, label, width, history_lines, avg_util, avg_mem, color_on
-            )
-        )
-
         table_gap = " │ " if gpu_columns > 1 else ""
         table_inner_width = width - 2 - len(table_gap) * (gpu_columns - 1)
         cell_width, cell_remainder = divmod(table_inner_width, gpu_columns)
         cell_widths = [
-            cell_width + (1 if index < cell_remainder else 0)
-            for index in range(gpu_columns)
+            cell_width + (1 if column < cell_remainder else 0) for column in range(gpu_columns)
         ]
-        gauge_w = max(6, min(12, (min(cell_widths) - 62) // 2))
-        metric_width = gauge_w + 5
-        header_cell = (
-            f"  # TYPE   {'UTIL':<{metric_width}}  {'VRAM':<{metric_width}}  "
-            f"{'USED/TOTAL':>10} {'TEMP':>4} {'PWR':>5}"
+
+        cmd_of = {
+            int(gpu.get("index", -1)): (
+                normalize_cmd(_lead_proc(grouped[int(gpu.get("index", -1))]).get("cmdline") or "?"),
+                len({normalize_cmd(p.get("cmdline") or "?") for p in grouped[int(gpu.get("index", -1))]}),
+            )
+            for gpu in gpus
+            if grouped.get(int(gpu.get("index", -1)))
+        }
+        mixed_types = len({short_gpu_name(g.get("name", "")) for g in gpus}) > 1
+        command_need = max((len(cmd) for cmd, _ in cmd_of.values()), default=0)
+        spec = _table_spec(min(cell_widths), show_procs, mixed_types, command_need)
+        # Vertical budget: the table is fixed; the chart gets what is left but
+        # never more than the table is tall (a taller chart dwarfs the data),
+        # followed by one breathing row when there is room for it.
+        rest = (height - 2) - (1 + gpu_rows)
+        graph = min(rest, gpu_rows + 2) if rest >= 5 else 0
+        spacer = 1 if graph and rest > graph else 0
+
+        lines.extend(
+            _card_row(chart_line, width)
+            for chart_line in _host_history_lines(
+                history, label, width, graph, avg_util, avg_mem, color_on
+            )
         )
-        headers = [
-            _pad_visible(color(header_cell, "2", color_on), cell_widths[index])
-            for index in range(gpu_columns)
-        ]
-        lines.append(_card_row(table_gap.join(headers), width))
+        if spacer:
+            lines.append(_card_row("", width))
+        header_cell = color(_table_header(spec, show_procs), "2", color_on)
+        lines.append(
+            _card_row(
+                table_gap.join(_pad_visible(header_cell, w) for w in cell_widths),
+                width,
+            )
+        )
         for row_index in range(gpu_rows):
             cells = []
             for column in range(gpu_columns):
@@ -1104,25 +1395,30 @@ def _overview_block(
                     continue
                 gpu = gpus[gpu_index]
                 gi = int(gpu.get("index", -1))
+                above = int(gpus[gpu_index - 1].get("index", -1)) if row_index else None
+                repeat = (
+                    above is not None
+                    and gi in cmd_of
+                    and cmd_of.get(above) == cmd_of[gi]
+                    and cmd_of[gi][1] == 1
+                )
                 cells.append(
                     _gpu_table_cell(
                         gpu,
                         grouped.get(gi) or [],
                         cell_widths[column],
-                        gauge_w,
+                        spec,
+                        show_procs,
                         color_on,
+                        repeat,
+                        cmd_align,
+                        clock,
                     )
                 )
             lines.append(_card_row(table_gap.join(cells), width))
-
-    command = (
-        _command_summary(payload, width - 6, cmd_align, color_on)
-        if show_procs
-        else color("CMD hidden (p to show)", "90", color_on)
-    )
     while len(lines) < height - 1:
         lines.append(_card_row("", width))
-    lines.append(_card_bottom(command, width, color_on))
+    lines.append(_card_bottom(width, color_on))
     return [_pad_visible(line, width) for line in lines[:height]]
 
 
@@ -1136,6 +1432,7 @@ def render_overview(
     selected_host: int = 0,
     attention_only: bool = False,
     history: Optional[dict] = None,
+    clock: float = 0.0,
 ) -> str:
     """Render an all-host dashboard that adapts to terminal width and height."""
     width = cols
@@ -1182,11 +1479,24 @@ def render_overview(
     available_card_height = rows - 3 - (visible_rows - 1)
     row_height, row_remainder = divmod(available_card_height, visible_rows)
     row_height = max(block_height, row_height)
+    # A card never needs to be taller than table + chart + borders; any
+    # further height is spread as gaps between host rows (at most two extra
+    # blank lines each) instead of stretching the cards.
+    block_width_hint = width if columns == 1 else (width - 3 * (columns - 1)) // columns
+    max_gpus = max((len((e[2] or {}).get("gpus") or []) for e in visible), default=1)
+    gpu_rows = -(-max_gpus // _gpu_columns(block_width_hint, max_gpus))
+    card_cap = 2 * gpu_rows + 6
+    heights = [
+        min(card_cap, row_height + (1 if index < row_remainder else 0))
+        for index in range(visible_rows)
+    ]
+    spare = available_card_height - sum(heights)
+    gap_extra = min(2, spare // (visible_rows - 1)) if visible_rows > 1 else 0
 
     card_gap = 3
     block_width = width if columns == 1 else (width - card_gap * (columns - 1)) // columns
     for grid_row, offset in enumerate(range(0, len(visible), columns)):
-        current_height = row_height + (1 if grid_row < row_remainder else 0)
+        current_height = heights[grid_row]
         row_entries = visible[offset : offset + columns]
         row_columns = len(row_entries)
         blocks = [
@@ -1200,6 +1510,7 @@ def render_overview(
                 selected_host,
                 history_lines,
                 history,
+                clock,
             )
             for entry in row_entries
         ]
@@ -1220,8 +1531,9 @@ def render_overview(
             pieces.append(" " * right_margin)
             lines.append("".join(pieces))
         if offset + columns < len(visible):
-            lines.append("")
+            lines.extend([""] * (1 + gap_extra))
 
+    lines.extend([""] * max(0, rows - 2 - len(lines)))  # keep the footer on the last row
     lines.append("─" * width)
     page_tag = f"page {page + 1}/{page_count}" if page_count > 1 else "all hosts"
     lines.append(
@@ -1268,7 +1580,9 @@ def render_dashboard(
     selected_host: int,
     attention_only: bool,
     history: Optional[dict] = None,
+    clock: float = 0.0,
 ) -> str:
+    _animating[0] = False
     effective = layout
     if effective == "auto":
         effective = "overview" if _detail_line_estimate(results, show_procs) > rows else "detail"
@@ -1283,6 +1597,7 @@ def render_dashboard(
             selected_host=selected_host,
             attention_only=attention_only,
             history=history,
+            clock=clock,
         )
     detail_results = results
     if layout == "detail" and results:
@@ -1517,15 +1832,42 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "page_move": 0,
         "quit": False,
     }
-    # cache last probe results so C-a/C-e redraw is instant without re-SSH
+    # Probing every host over SSH takes seconds; it runs in a background
+    # thread so scrolling, key handling and resizes never wait for it.
     cache: dict = {"res": None, "history": {}}
+    painted: dict = {"lines": [], "size": None}
 
-    def once(force_collect: bool = True):
-        if force_collect or cache["res"] is None:
-            cache["res"] = collect(hosts)
-            _update_history(cache["history"], cache["res"])
-        results = cache["res"] or []
+    def draw() -> None:
         cols, rows = term_size()
+        if cache["res"] is None:
+            text = "\n".join(
+                [f" nvitop-cluster: probing {len(hosts)} host(s)…"] + [""] * (rows - 1)
+            )
+        else:
+            text = _render_current(cols, rows)
+        if watch is None:
+            print(text)
+            sys.stdout.flush()
+            return
+        lines = text.split("\n")
+        out = []
+        if painted["size"] != (cols, rows):
+            out.append("\033[H\033[J")
+            old: List[str] = []
+        else:
+            old = painted["lines"]
+        for index, line in enumerate(lines):
+            if index >= len(old) or old[index] != line:
+                out.append(f"\033[{index + 1};1H{line}\033[K")
+        if len(old) > len(lines):
+            out.append(f"\033[{len(lines) + 1};1H\033[J")
+        painted["lines"], painted["size"] = lines, (cols, rows)
+        if out:
+            sys.stdout.write("".join(out))
+            sys.stdout.flush()
+
+    def _render_current(cols: int, rows: int) -> str:
+        results = cache["res"] or []
 
         # Apply navigation against the currently visible host set so attention
         # mode skips healthy hosts and page keys land on an actual card.
@@ -1549,8 +1891,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             state["host_move"] = 0
             state["page_move"] = 0
 
-        text = render_dashboard(
-            cache["res"],
+        return render_dashboard(
+            results,
             color_on=color_on,
             show_procs=state["show_procs"],
             cmd_width=args.cmd_width,
@@ -1562,36 +1904,46 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             selected_host=state["selected_host"],
             attention_only=state["attention_only"],
             history=cache["history"],
+            clock=time.monotonic(),
         )
-        if watch is not None:
-            sys.stdout.write("\033[H\033[J")
-            # The dashboard already occupies exactly ``rows`` lines.  A final
-            # print newline would advance to row + 1, scroll away the title,
-            # and leave an apparent blank line at the bottom.
-            sys.stdout.write(text)
-        else:
-            print(text)
-        sys.stdout.flush()
+
+    def adopt(results) -> None:
+        cache["res"] = results
+        _update_history(cache["history"], results)
 
     if watch is None:
-        once(True)
+        adopt(collect(hosts))
+        draw()
         return 0
 
+    streams = ProbeStreams(hosts, watch)
+    streams.start()
+    last_sig = None
     try:
         with _CbreakTTY():
+            sys.stdout.write("\033[?25l")
             while not state["quit"]:
-                once(force_collect=True)
-                # poll keys for `watch` seconds; C-a/C-e redraw without re-probe
-                deadline = time.monotonic() + watch
-                while not state["quit"] and time.monotonic() < deadline:
-                    remain = deadline - time.monotonic()
-                    if _read_keys(remain, state):
-                        if state["quit"]:
-                            break
-                        once(force_collect=False)  # instant align flip
-                        # after key redraw, continue waiting rest of interval
+                for entry in streams.drain():
+                    _update_history(cache["history"], [entry])
+                snap = streams.snapshot()
+                sig = (streams.version, tuple(item[2] for item in snap))
+                fresh = sig != last_sig
+                last_sig = sig
+                if streams.has_data():
+                    cache["res"] = snap
+                resized = painted["size"] != term_size()
+                if fresh or resized or cache["res"] is None or state.get("dirty", True) or _animating[0]:
+                    draw()
+                    state["dirty"] = False
+                # Frame pacing: one character per frame while text scrolls.
+                if _read_keys(1.0 / _SCROLL_CPS if _animating[0] else 0.2, state):
+                    state["dirty"] = True
     except KeyboardInterrupt:
         pass
+    finally:
+        streams.stop()
+        sys.stdout.write("\033[?25h")
+        close_connections([h for h in hosts if not is_local(h, _local_ips())])
     sys.stdout.write("\n")
     sys.stdout.flush()
     return 0

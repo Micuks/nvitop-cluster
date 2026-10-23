@@ -6,11 +6,14 @@ Emits one JSON object on stdout.
 """
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import pwd
+import shutil
 import subprocess
 import sys
+import time
 from typing import Optional
 
 TOOL = os.environ.get(
@@ -38,25 +41,46 @@ def _import_pid_map():
         return None
 
 
-def _run(cmd: str) -> str:
+_GPU_QUERY = [
+    "--query-gpu=index,uuid,name,utilization.gpu,memory.used,memory.total,"
+    "temperature.gpu,power.draw",
+    "--format=csv,noheader,nounits",
+]
+_APPS_QUERY = [
+    "--query-compute-apps=gpu_uuid,pid,used_gpu_memory",
+    "--format=csv,noheader,nounits",
+]
+
+
+def _start(args: list) -> Optional[subprocess.Popen]:
+    """Start nvidia-smi without a login shell (profile scripts cost ~0.5 s).
+
+    Falls back to ``bash -lc`` only when it is not on the plain PATH.
+    """
+    exe = shutil.which("nvidia-smi")
+    argv = [exe, *args] if exe else ["bash", "-lc", "nvidia-smi " + " ".join(args)]
     try:
-        return subprocess.check_output(
-            ["bash", "-lc", cmd],
-            text=True,
-            stderr=subprocess.DEVNULL,
-            timeout=20,
+        return subprocess.Popen(
+            argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True
         )
     except Exception:
+        return None
+
+
+def _finish(proc: Optional[subprocess.Popen], timeout: float = 20.0) -> str:
+    if proc is None:
+        return ""
+    try:
+        out, _ = proc.communicate(timeout=timeout)
+        return out or ""
+    except Exception:
+        proc.kill()
         return ""
 
 
-def _gpu_rows() -> list:
-    q = (
-        "nvidia-smi --query-gpu=index,uuid,name,utilization.gpu,memory.used,"
-        "memory.total,temperature.gpu,power.draw --format=csv,noheader,nounits"
-    )
+def _gpu_rows(text: str) -> list:
     rows = []
-    for line in _run(q).splitlines():
+    for line in text.splitlines():
         parts = [p.strip() for p in line.split(",")]
         if len(parts) < 7:
             continue
@@ -134,7 +158,7 @@ def _process_elapsed_seconds(pid: int) -> Optional[float]:
         return None
 
 
-def _proc_rows(uuid_to_index: dict) -> list:
+def _proc_rows(uuid_to_index: dict, apps_text: str) -> list:
     # Prefer pid-map resolution (host NVML pid -> container pid)
     pm = _import_pid_map()
     try:
@@ -142,12 +166,8 @@ def _proc_rows(uuid_to_index: dict) -> list:
     except Exception:
         mapping = {}
 
-    q = (
-        "nvidia-smi --query-compute-apps=gpu_uuid,pid,used_gpu_memory "
-        "--format=csv,noheader,nounits"
-    )
     out = []
-    for line in _run(q).splitlines():
+    for line in apps_text.splitlines():
         parts = [p.strip() for p in line.split(",")]
         if len(parts) < 3:
             continue
@@ -202,18 +222,47 @@ def _proc_rows(uuid_to_index: dict) -> list:
     return out
 
 
-def main() -> int:
-    gpus = _gpu_rows()
+def sample() -> dict:
+    # The two nvidia-smi queries are independent: run them side by side.
+    gpu_job = _start(_GPU_QUERY)
+    apps_job = _start(_APPS_QUERY)
+    gpus = _gpu_rows(_finish(gpu_job))
     uuid_to_index = {g["uuid"]: g["index"] for g in gpus}
-    procs = _proc_rows(uuid_to_index)
-    payload = {
+    procs = _proc_rows(uuid_to_index, _finish(apps_job))
+    return {
         "hostname": os.uname().nodename if hasattr(os, "uname") else "",
         "gpus": gpus,
         "procs": procs,
     }
-    json.dump(payload, sys.stdout, ensure_ascii=False, separators=(",", ":"))
-    sys.stdout.write("\n")
-    return 0
+
+
+def _emit(payload: dict) -> bool:
+    try:
+        json.dump(payload, sys.stdout, ensure_ascii=False, separators=(",", ":"))
+        sys.stdout.write("\n")
+        sys.stdout.flush()
+        return True
+    except (BrokenPipeError, OSError):
+        return False  # the reader went away: stop sampling
+
+
+def main(argv: Optional[list] = None) -> int:
+    parser = argparse.ArgumentParser(description="nvitop-cluster single-node probe")
+    parser.add_argument(
+        "--stream",
+        type=float,
+        default=0.0,
+        metavar="SECONDS",
+        help="keep running and print one JSON line every SECONDS (default: print once)",
+    )
+    args = parser.parse_args(argv)
+    if args.stream <= 0:
+        return 0 if _emit(sample()) else 1
+    while True:
+        started = time.monotonic()
+        if not _emit(sample()):
+            return 0
+        time.sleep(max(0.2, args.stream - (time.monotonic() - started)))
 
 
 if __name__ == "__main__":

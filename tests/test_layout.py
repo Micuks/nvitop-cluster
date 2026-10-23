@@ -1,8 +1,13 @@
 import re
+import sys
+import time
 import unittest
 
 from nvitop_cluster.nvitop_cluster import (
     _format_running_time,
+    ProbeStreams,
+    _marquee,
+    util_level_code,
     _history_chart,
     _history_key,
     _update_history,
@@ -48,25 +53,6 @@ def fake_results(hosts=8, gpus_per_host=8):
 
 
 class LayoutTests(unittest.TestCase):
-    def test_command_footer_uses_high_contrast_hierarchy(self):
-        text = render_dashboard(
-            fake_results(hosts=1),
-            color_on=True,
-            show_procs=True,
-            cmd_width=0,
-            cols=160,
-            rows=30,
-            verbose=False,
-            cmd_align="left",
-            layout="overview",
-            selected_host=0,
-            attention_only=False,
-        )
-        self.assertIn("\x1b[1;93mCMD ×8\x1b[0m", text)
-        self.assertIn("\x1b[1;96mTIME 25:01:01\x1b[0m", text)
-        self.assertIn("\x1b[90mroot\x1b[0m", text)
-        self.assertIn("\x1b[97mapp/video_temporal/launch.py", text)
-
     def test_running_time_matches_nvitop_format(self):
         self.assertEqual(_format_running_time(5), "0:05")
         self.assertEqual(_format_running_time(65), "1:05")
@@ -93,8 +79,8 @@ class LayoutTests(unittest.TestCase):
         self.assertLessEqual(max(map(len, lines)), 215)
         self.assertIn("10.48.40.90", text)
         self.assertIn("10.48.40.97", text)
-        self.assertIn("CMD ×8", text)
-        self.assertIn("TIME 25:01:01", text)
+        self.assertIn("app/video_temporal/launc", text)
+        self.assertIn("25:01:01", text)
         self.assertIn("UTIL", text)
         self.assertIn("VRAM", text)
         self.assertNotIn("#100000", text)
@@ -151,8 +137,9 @@ class LayoutTests(unittest.TestCase):
         self.assertEqual(lines[1].count("╮"), 2)
         first_history = next(line for line in lines if "UTIL HISTORY" in line)
         self.assertIn("VRAM HISTORY", first_history)
-        table_header = next(line for line in lines if line.count("# TYPE") >= 2)
-        self.assertGreaterEqual(table_header.count("# TYPE"), 4)
+        table_header = next(line for line in lines if line.count("COMMAND") >= 2)
+        self.assertEqual(table_header.count("COMMAND"), 2)
+        self.assertNotIn("TYPE", table_header)
 
     def test_history_chart_uses_connected_braille_trace(self):
         chart = _history_chart(
@@ -211,8 +198,8 @@ class LayoutTests(unittest.TestCase):
         self.assertEqual(lines[1].count("╭─"), 4)
         self.assertIn("10.48.40.105", text)
         self.assertNotIn("page 1/", text)
-        self.assertEqual(text.count("UTIL RANGE"), 16)
-        self.assertEqual(text.count("THERMAL"), 16)
+        self.assertNotIn("UTIL RANGE", text)
+        self.assertEqual(text.count("TIME"), 16)
         self.assertEqual(len(lines), 70)
         self.assertEqual(max(map(len, lines)), 319)
 
@@ -286,6 +273,216 @@ class LayoutTests(unittest.TestCase):
         )
         self.assertIn("⚠ idle", text)
         self.assertNotIn("  1 H800", text)
+
+    def test_utilization_colors_run_from_green_idle_to_red_saturated(self):
+        self.assertEqual(util_level_code(0), "92")
+        self.assertEqual(util_level_code(39.9), "92")
+        self.assertEqual(util_level_code(40), "93")
+        self.assertEqual(util_level_code(74.9), "93")
+        self.assertEqual(util_level_code(75), "91")
+        self.assertEqual(util_level_code(100), "91")
+
+    def test_marquee_scrolls_long_text_and_leaves_short_text_alone(self):
+        text = "abcdefghijklmnopqrstuvwxyz"
+        self.assertEqual(_marquee("short", 10, 123.0), "short")
+        self.assertEqual(_marquee(text, 10, 0.0), "abcdefghi…")
+        end = _marquee(text, 10, 1000.0 % 1 + 2 + 16 / 6 + 0.5)  # past the scroll
+        self.assertEqual(end, "…rstuvwxyz")
+        middle = _marquee(text, 10, 2 + 1.0)  # 6 chars into the scroll
+        self.assertTrue(middle.startswith("…") and middle.endswith("…"))
+        self.assertEqual(len(middle), 10)
+        self.assertEqual(_marquee(text, 10, 0.0, "right"), "…rstuvwxyz")
+
+    def test_rows_of_a_column_scroll_on_one_schedule(self):
+        long_text = "x" * 40
+        short_text = "y" * 25
+        # While the long row is still scrolling, the shorter row has already
+        # reached its own tail and waits there instead of restarting early.
+        clock = 2 + 20 / 6  # 20 chars into a 30-char scroll (width 10)
+        self.assertTrue(_marquee(long_text, 10, clock, span=40).startswith("…"))
+        self.assertEqual(_marquee(short_text, 10, clock, span=40), "…" + "y" * 9)
+        self.assertEqual(_marquee(short_text, 10, 0.0, span=40), "y" * 9 + "…")
+
+    def test_full_command_is_never_abbreviated_and_long_ones_scroll(self):
+        results = fake_results(hosts=1)
+        command = results[0][1]["procs"][0]["cmdline"]
+        kwargs = dict(
+            color_on=False, show_procs=True, cmd_width=0, rows=30, verbose=False,
+            cmd_align="left", layout="overview", selected_host=0, attention_only=False,
+        )
+        wide = render_dashboard(results, cols=200, **kwargs)
+        self.assertIn("launch.py --fname /very/long/run/name/that/must/not/wrap", wide)
+        self.assertNotIn("…/", wide)
+        narrow_start = render_dashboard(results, cols=100, clock=0.0, **kwargs)
+        narrow_later = render_dashboard(results, cols=100, clock=6.0, **kwargs)
+        self.assertNotEqual(narrow_start, narrow_later)
+        self.assertEqual(
+            len({len(line) for line in narrow_start.splitlines()[1:-2] if line}), 1
+        )
+        self.assertIn("…", narrow_start)
+
+    def test_type_column_only_when_gpu_models_are_mixed(self):
+        results = fake_results(hosts=1)
+        kwargs = dict(
+            color_on=False, show_procs=True, cmd_width=0, cols=120, rows=30, verbose=False,
+            cmd_align="left", layout="overview", selected_host=0, attention_only=False,
+        )
+        self.assertNotIn("TYPE", render_dashboard(results, **kwargs))
+        results[0][1]["gpus"][3]["name"] = "NVIDIA A100"
+        self.assertIn("TYPE", render_dashboard(results, **kwargs))
+
+    def test_wide_card_shows_command_once_then_ditto_for_same_job(self):
+        results = fake_results(hosts=1)
+        text = render_dashboard(
+            results,
+            color_on=False,
+            show_procs=True,
+            cmd_width=0,
+            cols=200,
+            rows=30,
+            verbose=False,
+            cmd_align="left",
+            layout="overview",
+            selected_host=0,
+            attention_only=False,
+        )
+        rows = [line for line in text.splitlines() if re.match(r"│\s+\d+\s+[█░]", line)]
+        self.assertEqual(len(rows), 8)
+        self.assertEqual(sum("launch.py --fname" in row for row in rows), 1)
+        self.assertEqual(sum(row.rstrip("│ ").endswith('"') for row in rows), 7)
+        self.assertNotIn("GPU 0-7", text)
+
+    def test_each_gpu_row_carries_its_own_job_and_time(self):
+        results = fake_results(hosts=1)
+        first = "/x/olmes_dev.py score --checkpoint runs/prism-P1-TN-s1729-v1/s.pt"
+        for proc in results[0][1]["procs"]:
+            even = proc["gpu_index"] % 2 == 0
+            proc["cmdline"] = first if even else first.replace("s1729", "s271828")
+            proc["elapsed"] = 125 if even else 90061
+        text = render_dashboard(
+            results,
+            color_on=False,
+            show_procs=True,
+            cmd_width=0,
+            cols=200,
+            rows=30,
+            verbose=False,
+            cmd_align="left",
+            layout="overview",
+            selected_host=0,
+            attention_only=False,
+        )
+        rows = {int(line.split()[1]): line for line in text.splitlines() if re.match(r"│\s+\d+\s+[█░]", line)}
+        self.assertIn("/x/olmes_dev.py score --checkpoint runs/prism-P1-TN-s1729-v1/s.pt", rows[0])
+        self.assertIn("2:05", rows[0])
+        self.assertIn("/x/olmes_dev.py score --checkpoint runs/prism-P1-TN-s271828-v1/s.pt", rows[1])
+        self.assertIn("25:01:01", rows[1])
+        self.assertNotIn("AVG  UTIL", text)
+
+    def test_tall_windows_keep_cards_balanced_and_footer_in_place(self):
+        results = fake_results(hosts=4)
+        results[1][1]["procs"] = []
+        kwargs = dict(
+            color_on=False, show_procs=True, cmd_width=0, verbose=False, cmd_align="left",
+            layout="overview", selected_host=0, attention_only=False,
+        )
+        text = render_dashboard(results, cols=200, rows=70, **kwargs)
+        lines = text.splitlines()
+        self.assertEqual(len(lines), 70)
+        self.assertIn("all hosts", lines[-1])
+        # A chart is never taller than the 8-row GPU table beside it.
+        card_end = next(i for i, line in enumerate(lines) if line.startswith("╰"))
+        plot_rows = [line for line in lines[1:card_end] if "┤" in line]
+        self.assertLessEqual(len(plot_rows), 8)
+        self.assertGreaterEqual(len(plot_rows), 3)
+        # No card interior has a run of blank rows.
+        run = longest = 0
+        for line in lines:
+            run = run + 1 if re.fullmatch(r"│\s+│.*", line) and not re.search(r"\S", line.split("│")[1]) else 0
+            longest = max(longest, run)
+        self.assertLessEqual(longest, 1)
+
+    def test_every_size_fits_the_terminal(self):
+        for cols in (80, 100, 120, 160, 215, 319):
+            for rows in (24, 40, 58):
+                with self.subTest(cols=cols, rows=rows):
+                    text = render_dashboard(
+                        fake_results(hosts=4),
+                        color_on=False,
+                        show_procs=True,
+                        cmd_width=0,
+                        cols=cols,
+                        rows=rows,
+                        verbose=False,
+                        cmd_align="left",
+                        layout="overview",
+                        selected_host=0,
+                        attention_only=False,
+                    )
+                    lines = text.splitlines()
+                    self.assertLessEqual(len(lines), rows)
+                    self.assertLessEqual(max(map(len, lines)), cols)
+                    if cols >= 100:
+                        self.assertIn("TIME", text)
+                    self.assertIn("TEMP", text)
+                    self.assertIn("PWR", text)
+
+
+def wait_until(condition, timeout=8.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if condition():
+            return True
+        time.sleep(0.02)
+    return False
+
+
+class StreamTests(unittest.TestCase):
+    def streams(self, script, stale_after=0.0):
+        streams = ProbeStreams(
+            ["h1"],
+            0.5,
+            argv_for=lambda host, local: [sys.executable, "-c", script],
+            stale_after=stale_after,
+        )
+        self.addCleanup(streams.stop)
+        streams.start()
+        return streams
+
+    def test_streaming_probe_feeds_latest_sample_without_polling(self):
+        script = (
+            "import time\nfor i in range(1000):\n"
+            "    print('{\"gpus\":[],\"procs\":[],\"n\":%d}' % i, flush=True)\n"
+            "    time.sleep(0.05)\n"
+        )
+        streams = self.streams(script)
+        self.assertTrue(wait_until(lambda: streams.has_data()))
+        label, payload, error = streams.snapshot()[0]
+        self.assertEqual((label, error), ("h1", None))
+        self.assertEqual(len(streams.drain()), 1)
+        self.assertEqual(streams.drain(), [])  # nothing new until the next line
+        self.assertTrue(wait_until(lambda: len(streams.drain()) == 1))
+
+    def test_probe_that_prints_once_is_rerun_every_interval(self):
+        script = "print('{\"gpus\":[],\"procs\":[]}')"
+        streams = self.streams(script)
+        self.assertTrue(wait_until(lambda: streams._hosts[0]["seq"] >= 2))
+
+    def test_failing_probe_reports_its_message(self):
+        script = "import sys; print('probe not found', file=sys.stderr); sys.exit(127)"
+        streams = self.streams(script)
+        self.assertTrue(
+            wait_until(lambda: streams.snapshot()[0][2] == "probe not found")
+        )
+        self.assertIsNone(streams.snapshot()[0][1])
+
+    def test_silent_probe_goes_stale(self):
+        script = "import time; print('{\"gpus\":[],\"procs\":[]}', flush=True); time.sleep(60)"
+        streams = self.streams(script, stale_after=0.3)
+        self.assertTrue(wait_until(lambda: streams.has_data()))
+        self.assertTrue(
+            wait_until(lambda: (streams.snapshot()[0][2] or "").startswith("no data for"))
+        )
 
 
 if __name__ == "__main__":
